@@ -1,0 +1,194 @@
+mport cv2
+import time
+import threading
+import queue
+import base64
+import sys
+import numpy as np
+import qr_protocol
+
+# --- SAFE IMPORTS ---
+decode = None
+ZBarSymbol = None
+try:
+    import pyzbar.pyzbar as pyzbar_lib
+
+    decode = pyzbar_lib.decode
+    ZBarSymbol = pyzbar_lib.ZBarSymbol
+except ImportError:
+    print("❌ CRITICAL: 'pyzbar' not found.")
+    sys.exit(1)
+
+WINDOW_NAME = "QR Transceiver"
+
+
+class Transceiver:
+    def __init__(self):
+        # State
+        self.outgoing_stack = []
+        self.incoming_stack = {}
+        self.ack_queue = queue.Queue()
+        self.total_expected = 0
+        self.running = True
+        self.data_lock = threading.Lock()
+
+        # Create a "Splash Screen" so the window is never empty
+        self.current_display_img = np.zeros((400, 400, 3), dtype=np.uint8)
+        cv2.putText(self.current_display_img, "SYSTEM READY", (50, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255),
+                    2)
+
+        # Camera Setup
+        print("📷 Initializing Camera...")
+        self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        if not self.cap.isOpened(): self.cap = cv2.VideoCapture(0)
+
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+    def receiver_loop(self):
+        print("✅ Receiver Thread Started")
+        while self.running:
+            try:
+                ret, frame = self.cap.read()
+                if not ret:
+                    time.sleep(0.1) # TBD
+                    continue
+
+                decoded_message_objs = decode(frame, symbols=[ZBarSymbol.QRCODE])
+
+                # TODO: handle message
+                for obj in decoded_message_objs:
+                    raw_data = obj.data.decode("utf-8")
+                    parsed = qr_protocol.parse_packet(raw_data)
+                    if not parsed: continue
+
+                    p_type, seq, total, payload = parsed
+
+
+                    with self.data_lock:
+                        if p_type == "DAT":
+                            if seq not in self.incoming_stack:
+                                print(f"   📥 [RECV] Packet {seq}/{total}")
+                                self.incoming_stack[seq] = payload
+                                self.total_expected = total
+                                self.ack_queue.put(qr_protocol.create_packet("ACK", seq, 0, ""))
+
+                        # finalize message:
+                        elif p_type == "ACK":
+                            # Remove confirmed packet
+                            for i in range(len(self.outgoing_stack) - 1, -1, -1):
+                                if f"|{seq}|" in self.outgoing_stack[i]:
+                                    print(f"   ✅ [SENT] Packet {seq} Confirmed!")
+                                    del self.outgoing_stack[i]
+                                    break
+            except Exception as e:
+                print(f"⚠️ Receiver Error: {e}")
+
+    def sender_loop(self):
+        print("✅ Sender Thread Started")
+        idx = 0
+        while self.running:
+            try:
+                packet_to_send = None
+                color = (0, 0, 0)
+
+                with self.data_lock:
+                    if not self.ack_queue.empty():
+                        packet_to_send = self.ack_queue.get()
+                        color = (0, 255, 0)  # Green (ACK)
+                    elif len(self.outgoing_stack) > 0:
+                        safe_idx = idx % len(self.outgoing_stack)
+                        packet_to_send = self.outgoing_stack[safe_idx]
+                        idx += 1
+                        color = (0, 0, 255)  # Red (DATA)
+                    else:
+                        packet_to_send = qr_protocol.create_packet("HBT", 0, 0, "")
+                        color = (100, 100, 100)  # Gray (IDLE)
+
+                # Generate QR (Error handled inside qr_protocol)
+                self.current_display_img = qr_protocol.generate_qr(packet_to_send, color)
+                time.sleep(0.2)
+
+            except Exception as e:
+                print(f"⚠️ Sender Error: {e}")
+                time.sleep(1)
+
+    def input_loop(self):
+        """Separate thread just for typing commands"""
+        print("✅ Input Thread Started")
+        print("   Type a file path and press ENTER to send.")
+        print("   (e.g., C:/image.png)")
+
+        while self.running:
+            try:
+                # This blocks, but only this thread
+                user_input = input()
+                if user_input.strip() == "": continue
+
+                # Load file
+                clean_path = user_input.strip().strip('"')
+                with open(clean_path, "rb") as f:
+                    file_bytes = f.read()
+
+                new_packets = qr_protocol.encode_file(file_bytes)
+                with self.data_lock:
+                    self.outgoing_stack.extend(new_packets)
+                print(f"🚀 Loaded {len(new_packets)} packets! Transmission starting...")
+
+            except Exception as e:
+                print(f"❌ Error loading file: {e}")
+
+    def run(self):
+        # 1. Start Background Threads
+        threading.Thread(target=self.receiver_loop, daemon=True).start()
+        threading.Thread(target=self.sender_loop, daemon=True).start()
+        threading.Thread(target=self.input_loop, daemon=True).start()
+
+        # 2. Setup Window
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+        cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+        print("=== SYSTEM RUNNING ===")
+        print("Press 'q' in the window to quit.")
+
+        # 3. Main GUI Loop
+        while self.running:
+            if self.current_display_img is not None:
+                cv2.imshow(WINDOW_NAME, self.current_display_img)
+
+            # Check Completion
+            check_complete = False
+            with self.data_lock:
+                if self.total_expected > 0 and len(self.incoming_stack) == self.total_expected:
+                    check_complete = True
+
+            if check_complete:
+                print("🎉 FILE RECEIVED COMPLETELY!")
+                self.save_file()
+
+            # Exit Logic
+            if cv2.waitKey(100) & 0xFF == ord('q'):
+                self.running = False
+                break
+
+        cv2.destroyAllWindows()
+
+    def save_file(self):
+        try:
+            sorted_chunks = [self.incoming_stack[i] for i in range(1, self.total_expected + 1)]
+            full_b64 = "".join(sorted_chunks)
+            file_data = base64.b64decode(full_b64)
+            filename = f"received_{int(time.time())}.bin"
+            with open(filename, "wb") as f:
+                f.write(file_data)
+            print(f"💾 Saved to {filename}")
+            with self.data_lock:
+                self.incoming_stack.clear()
+                self.total_expected = 0
+        except:
+            pass
+
+
+if __name__ == "__main__":
+    t = Transceiver()
+    t.run()
